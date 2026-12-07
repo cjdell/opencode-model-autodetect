@@ -2,10 +2,15 @@
 # Install the auto-context plugin and manage its server list — no config
 # files to edit by hand.
 #
-#   install.sh add <endpoint> [providerID]   register a server (installs plugin too)
+#   install.sh add <endpoint> [providerID] [--api-key KEY]   register a server (installs plugin too)
 #   install.sh remove <endpoint>             forget a server
 #   install.sh list                          show registered servers
 #   install.sh install                       install/update the plugin file only
+#
+# `--api-key KEY` (or AUTO_CONTEXT_API_KEY in the environment) records a bearer
+# token for a server that 401s an unkeyed GET /models — a hosted gateway, an
+# OpenAI-compatible proxy with auth. The key is written to
+# auto-context.servers.json, which the installer keeps at chmod 600.
 #
 # Respects OPENCODE_CONFIG_DIR (default ~/.config/opencode). Set
 # AUTO_CONTEXT_SRC to a local path or URL to install from somewhere other
@@ -28,6 +33,7 @@ const file = process.env.SERVERS_FILE;
 const mode = process.env.MODE;
 const endpoint = (process.env.ENDPOINT || "").replace(/\/+$/, "");
 const provider = process.env.PROVIDER || "";
+const apiKey = process.env.API_KEY || "";
 
 let servers = [];
 if (fs.existsSync(file)) {
@@ -69,14 +75,28 @@ if (mode === "add") {
   const providerID = provider || hostProvider(endpoint);
   const existing = servers.find((server) => strip(server) === endpoint);
   if (existing) {
+    const before = JSON.stringify(existing);
     if (provider && existing.providerID !== providerID) existing.providerID = providerID;
-    console.log(`already registered as "${existing.providerID}" (${endpoint})`);
+    // Re-running `add --api-key` on a registered server updates its key: the
+    // one-line setup is idempotent, and a rotated token should not need
+    // `remove` then `add`. Writing only on a real change keeps the file's
+    // mtime stable when the same line is run twice.
+    if (apiKey) existing.apiKey = apiKey;
+    if (JSON.stringify(existing) !== before) {
+      fs.mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(servers, null, 2) + "\n", { mode: 0o600 });
+    }
+    console.log(
+      `already registered as "${existing.providerID}" (${endpoint})${apiKey ? ", api key updated" : ""}`,
+    );
   } else {
     const entry = { endpoint, providerID };
+    if (apiKey) entry.apiKey = apiKey;
     if (servers.length === 0) entry.setDefault = true;
     servers.push(entry);
     fs.mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(servers, null, 2) + "\n");
+    // 0600, not the umask default: this file now holds bearer tokens.
+    fs.writeFileSync(file, JSON.stringify(servers, null, 2) + "\n", { mode: 0o600 });
     console.log(
       `added "${providerID}" (alias ${providerID}/current${entry.setDefault ? ", catalog default" : ""})`,
     );
@@ -92,7 +112,7 @@ if (mode === "add") {
   } else {
     servers.forEach((server, index) => {
       const isDefault = server.setDefault === true || (server.setDefault === undefined && index === 0);
-      console.log(`${server.providerID || "?"}\t${server.endpoint}${isDefault ? "\t(default)" : ""}`);
+      console.log(`${server.providerID || "?"}\t${server.endpoint}${server.apiKey ? "\t(api key)" : ""}${isDefault ? "\t(default)" : ""}`);
     });
   }
 }
@@ -119,9 +139,21 @@ case "$MODE" in
     install_plugin
     ;;
   add)
-    ENDPOINT="${2:?usage: install.sh add <endpoint> [providerID]}"
+    ENDPOINT="${2:?usage: install.sh add <endpoint> [providerID] [--api-key KEY]}"
+    shift 2
+    PROVIDER=""
+    API_KEY="${AUTO_CONTEXT_API_KEY:-}"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --api-key) API_KEY="${2:?--api-key needs a value}"; shift ;;
+        --api-key=*) API_KEY="${1#--api-key=}" ;;
+        -*) echo "unknown option: $1" >&2; exit 2 ;;
+        *) [ -z "$PROVIDER" ] && PROVIDER="$1" || { echo "unexpected argument: $1" >&2; exit 2; } ;;
+      esac
+      shift
+    done
     install_plugin
-    MODE=add ENDPOINT="$ENDPOINT" PROVIDER="${3:-}" SERVERS_FILE="$SERVERS_FILE" run_js
+    MODE=add ENDPOINT="$ENDPOINT" PROVIDER="$PROVIDER" API_KEY="$API_KEY" SERVERS_FILE="$SERVERS_FILE" run_js
     echo "restart OpenCode (or wait for the next poll) to pick it up"
     ;;
   remove)
@@ -132,7 +164,7 @@ case "$MODE" in
     MODE=list SERVERS_FILE="$SERVERS_FILE" run_js
     ;;
   *)
-    echo "usage: install.sh [add <endpoint> [providerID] | remove <endpoint> | list | install]" >&2
+    echo "usage: install.sh [add <endpoint> [providerID] [--api-key KEY] | remove <endpoint> | list | install]" >&2
     exit 2
     ;;
 esac

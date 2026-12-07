@@ -14,6 +14,12 @@ import { readFileSync } from "node:fs"
 // currently-loaded model, so sessions and references keep working when the
 // llama.cpp alias changes. Only one server may claim the catalog default.
 //
+// A server behind a bearer-token gate (an endpoint that 401s an unkeyed
+// `GET /models`) takes `apiKey`: it is sent as `Authorization: Bearer <key>`
+// on the probe and handed to the provider for the completion calls. Sources,
+// first match wins: the server's own `apiKey`, the plugin option `apiKey`,
+// `AUTO_CONTEXT_API_KEY`, then "" (no header).
+//
 // The output limit is clamped to a quarter of the detected context so a small
 // self-hosted context window still leaves room for the prompt.
 //
@@ -39,6 +45,8 @@ import { readFileSync } from "node:fs"
 //                set "" to disable
 //   setDefault:  make this server's alias the catalog default (default: first
 //                server only)
+//   apiKey:      bearer token for a gated server (default: the `apiKey`
+//                option, then $AUTO_CONTEXT_API_KEY, then none)
 //
 // `pollSeconds` sets the re-probe interval for every server (default 60).
 
@@ -48,6 +56,7 @@ type ServerConfig = {
   name: string
   stableID: string
   setDefault: boolean
+  apiKey: string
 }
 
 type ServerEntry = {
@@ -67,12 +76,17 @@ type ModelsResponse = {
   }>
 }
 
-const normalize = (server: any, index: number): ServerConfig => ({
+// `fallbackKey` is the plugin-level default (the `apiKey` option, else
+// $AUTO_CONTEXT_API_KEY); a server's own `apiKey` wins over it, and an
+// explicit "" disables the header for that one server — the same
+// explicit-empty-string-means-off rule as `stableID`.
+const normalize = (server: any, index: number, fallbackKey = ""): ServerConfig => ({
   endpoint: String(server?.endpoint ?? "").replace(/\/+$/, ""),
   providerID: String(server?.providerID ?? ""),
   name: typeof server?.name === "string" ? server.name : String(server?.providerID ?? ""),
   stableID: typeof server?.stableID === "string" ? server.stableID : "current",
   setDefault: server?.setDefault === undefined ? index === 0 : server.setDefault === true,
+  apiKey: typeof server?.apiKey === "string" ? server.apiKey : String(fallbackKey ?? ""),
 })
 
 const parseServers = (text: string): any[] | undefined => {
@@ -109,6 +123,9 @@ const envEndpointServers = (): any[] | undefined => {
       endpoint,
       providerID: process.env.AUTO_CONTEXT_PROVIDER_ID ?? hostProvider(endpoint),
       setDefault: true,
+      ...(process.env.AUTO_CONTEXT_API_KEY
+        ? { apiKey: process.env.AUTO_CONTEXT_API_KEY }
+        : {}),
     },
   ]
 }
@@ -124,8 +141,15 @@ const fileServers = (): any[] | undefined => {
 export default Plugin.define({
   id: "auto-context",
   async setup(ctx) {
+    // The plugin-level key default, read once: a server entry that names its own
+    // `apiKey` wins, and one that names none inherits this.
+    const optionsKey =
+      typeof ctx.options.apiKey === "string"
+        ? ctx.options.apiKey
+        : (process.env.AUTO_CONTEXT_API_KEY ?? "")
+
     const optionsServers = Array.isArray(ctx.options.servers)
-      ? ctx.options.servers.map(normalize)
+      ? ctx.options.servers.map((server: any, index: number) => normalize(server, index, optionsKey))
       : undefined
 
     const readServers = (): ServerConfig[] => {
@@ -134,7 +158,7 @@ export default Plugin.define({
         (parseServers(process.env.AUTO_CONTEXT_SERVERS ?? "") ??
           envEndpointServers() ??
           fileServers() ??
-          []).map(normalize)
+          []).map((server: any, index: number) => normalize(server, index, optionsKey))
       return configured.filter((server) => server.endpoint.length > 0 && server.providerID.length > 0)
     }
 
@@ -181,6 +205,10 @@ export default Plugin.define({
         try {
           const response = await fetch(`${server.endpoint}/models`, {
             signal: AbortSignal.timeout(5000),
+            // Absent rather than empty: `Bearer ` with nothing after it is a header a
+            // strict gate may read as a malformed credential rather than as "none
+            // supplied", and an ungated llama.cpp ignores an empty bearer anyway.
+            ...(server.apiKey ? { headers: { Authorization: `Bearer ${server.apiKey}` } } : {}),
           })
           if (!response.ok) continue
           const body = (await response.json()) as ModelsResponse
@@ -231,7 +259,7 @@ export default Plugin.define({
             name: server.name,
             activation: "enabled",
             package: "@opencode/ai/providers/openai-compatible",
-            settings: { baseURL: server.endpoint, provider: server.providerID, apiKey: "" },
+            settings: { baseURL: server.endpoint, provider: server.providerID, apiKey: server.apiKey },
           } as any,
           models: modelsFor(server, entries) as any,
         })

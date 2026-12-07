@@ -14,6 +14,9 @@ every time you rotate a quant, resize the context, or hot-swap a model:
   `output_modalities` (vision models light up as vision models).
 - **A stable alias ID** per server that always points at the currently-loaded
   model, so a favourite/reference like `llama/current` survives model swaps.
+- **Bearer auth for a gated server** (`apiKey` / `--api-key`), so an endpoint
+  that 401s an unkeyed `/models` — a hosted gateway, a space's front door —
+  works as easily as an open one.
 - **One server can claim the catalog default**, so OpenCode starts up on your
   local model without a `model` setting.
 - **Live updates**: servers are re-polled (default every 60 s); adds, removes,
@@ -44,10 +47,17 @@ curl -fsSL https://raw.githubusercontent.com/cjdell/opencode-model-autodetect/ma
   | bash -s -- add http://box.local:8080/v1
 ```
 
+A server behind a bearer-token gate takes `--api-key` on the same line:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/cjdell/opencode-model-autodetect/main/install.sh \
+  | bash -s -- add https://gateway.example.org/v1 myspace --api-key 'the-token'
+```
+
 Manage endpoints later the same way (save the script once, or re-run the curl):
 
 ```sh
-install.sh add <endpoint> [providerID]   # register a server
+install.sh add <endpoint> [providerID] [--api-key KEY]   # register a server
 install.sh remove <endpoint>             # forget one
 install.sh list                          # show what's registered
 install.sh install                       # install/update the plugin file only
@@ -66,7 +76,7 @@ The same subcommands are available (`save install.ps1` once, or re-run the
 `irm` line):
 
 ```powershell
-.\install.ps1 add <endpoint> [providerID]   # register a server
+.\install.ps1 add <endpoint> [providerID] [-ApiKey KEY]   # register a server
 .\install.ps1 remove <endpoint>             # forget one
 .\install.ps1 list                          # show what's registered
 .\install.ps1 install                       # install/update the plugin file only
@@ -96,8 +106,10 @@ configure it with one of the sources below.
   "plugin": [
     ["/path/to/opencode-model-autodetect/index.ts", {
       "servers": [
-        { "endpoint": "http://box.local:8080/v1", "providerID": "llama" }
+        { "endpoint": "http://box.local:8080/v1", "providerID": "llama" },
+        { "endpoint": "https://gateway.example.org/v1", "providerID": "myspace", "apiKey": "the-token" }
       ],
+      "apiKey": "the-token",
       "pollSeconds": 30
     }]
   ]
@@ -129,7 +141,11 @@ Servers are read from the first source that provides them:
     "stableID": "current",
     "setDefault": true
   },
-  { "endpoint": "http://other.local:8000/v1", "providerID": "vllm" }
+  {
+    "endpoint": "https://gateway.example.org/v1",
+    "providerID": "myspace",
+    "apiKey": "the-token"
+  }
 ]
 ```
 
@@ -142,9 +158,15 @@ Per-server fields (all optional unless noted):
 | `name`       | Display name in pickers.                                                                                        | `providerID`       |
 | `stableID`   | Alias ID kept pointing at the server's currently-loaded model; `""` disables the alias.                        | `"current"`        |
 | `setDefault` | Make this server's alias the catalog default. Only the first server with this set wins.                        | first server only  |
+| `apiKey`     | Bearer token sent as `Authorization: Bearer …` on the probe and handed to the provider for completions.         | the `apiKey` option |
 
-Top-level options: `pollSeconds` — re-probe interval for every server
-(minimum 5, default 60).
+Top-level options: `apiKey` — the default token for every server that names
+none (minimum 5, default 60); `pollSeconds` — the re-probe interval for every
+server. `AUTO_CONTEXT_API_KEY` is the environment form of the same default, and
+`--api-key` / `-ApiKey` is the installer's form of the per-server one.
+
+A server that names no key sends **no** `Authorization` header at all — not an
+empty `Bearer `. `install.sh` writes the file holding a token `chmod 600`.
 
 ## How it works
 
@@ -165,6 +187,11 @@ Top-level options: `pollSeconds` — re-probe interval for every server
 - **No models appear**: the endpoint must answer `GET ${endpoint}/models` with
   `{"data": [...]}`; check with `curl`. Unreachable servers are silently
   retried each poll — start llama.cpp first, models arrive on their own.
+- **A 401 is not an unreachable server**: a gated endpoint answers and refuses
+  at the same time, so add the token (`--api-key`, `apiKey`, or
+  `AUTO_CONTEXT_API_KEY`) and the models arrive on the next poll. Without a
+  key the plugin shows nothing rather than an error, because it cannot tell a
+  gated server from a down one.
 - **`@opencode/plugin` not found**: the import is provided by the OpenCode
   plugin runtime (>= 2.3). If you typecheck this file standalone, add
   `@opencode/plugin` as a devDependency.

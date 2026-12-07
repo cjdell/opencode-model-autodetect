@@ -2,10 +2,15 @@
 # files to edit by hand. Windows counterpart of install.sh; the plugin file
 # itself is identical on every platform.
 #
-#   .\install.ps1 add <endpoint> [providerID]   register a server (installs plugin too)
-#   .\install.ps1 remove <endpoint>             forget a server
-#   .\install.ps1 list                          show registered servers
-#   .\install.ps1 install                       install/update the plugin file only
+#   install.ps1 add <endpoint> [providerID] [-ApiKey KEY]   register a server (installs plugin too)
+#   install.ps1 remove <endpoint>             forget a server
+#   install.ps1 list                          show registered servers
+#   install.ps1 install                       install/update the plugin file only
+#
+# -ApiKey KEY (or AUTO_CONTEXT_API_KEY in the environment) records a bearer
+# token for a server that 401s an unkeyed GET /models — a hosted gateway, an
+# OpenAI-compatible proxy with auth. The key lands in
+# auto-context.servers.json beside the plugin file.
 #
 # One-liner from the README (positional args work with powershell.exe and pwsh):
 #
@@ -23,7 +28,8 @@
 param(
   [Parameter(Position = 0)][string]$Command,
   [Parameter(Position = 1)][string]$Endpoint,
-  [Parameter(Position = 2)][string]$ProviderID
+  [Parameter(Position = 2)][string]$ProviderID,
+  [Parameter(Position = 3)][string]$ApiKey
 )
 
 # irm | iex style invocation leaves the param block unbound unless args are
@@ -36,6 +42,7 @@ if (-not $Command) {
   }
   else { $Command = "install" }
 }
+if (-not $ApiKey) { $ApiKey = $env:AUTO_CONTEXT_API_KEY }
 
 $Repo = "cjdell/opencode-model-autodetect"
 if ($env:AUTO_CONTEXT_SRC) { $Src = $env:AUTO_CONTEXT_SRC } else { $Src = "https://raw.githubusercontent.com/$Repo/main/index.ts" }
@@ -103,14 +110,25 @@ function Invoke-Add {
   $servers = @(Get-Servers)
   $existing = $servers | Where-Object { ([string]$_.endpoint) -replace '/+$', '' -eq $Endpoint } | Select-Object -First 1
   if ($existing) {
+    $changed = $false
     if ($ProviderID -and $existing.providerID -ne $Id) {
       $existing.providerID = $Id
-      Save-Servers $servers
+      $changed = $true
     }
-    Write-Host "already registered as `"$($existing.providerID)`" ($Endpoint)"
+    # Re-running `add -ApiKey` on a registered server updates its key, so a
+    # rotated token does not need `remove` then `add` (mirrors install.sh).
+    if ($ApiKey -and $existing.apiKey -ne $ApiKey) {
+      $existing | Add-Member -Force -MemberType NoteProperty -Name apiKey -Value $ApiKey
+      $changed = $true
+    }
+    if ($changed) { Save-Servers $servers }
+    $note = "api key updated"
+    if (-not $ApiKey) { $note = "" }
+    Write-Host "already registered as `"$($existing.providerID)`" ($Endpoint)$(if ($note) { ", $note" })"
     return
   }
   $entry = [ordered]@{ endpoint = $Endpoint; providerID = $Id }
+  if ($ApiKey) { $entry.apiKey = $ApiKey }
   if ($servers.Count -eq 0) { $entry.setDefault = $true }
   Save-Servers (@($servers + $entry))
   $note = "added `"$Id`" (alias $Id/current"
@@ -137,7 +155,8 @@ function Invoke-List {
     $hasDefault = $server.PSObject.Properties.Name -contains "setDefault"
     $isDefault = $server.setDefault -eq $true -or ((-not $hasDefault) -and $index -eq 0)
     $suffix = ""
-    if ($isDefault) { $suffix = "`t(default)" }
+    if ($server.PSObject.Properties.Name -contains "apiKey") { $suffix += "`t(api key)" }
+    if ($isDefault) { $suffix += "`t(default)" }
     Write-Host "$($server.providerID)`t$($server.endpoint)$suffix"
     $index++
   }
@@ -146,12 +165,12 @@ function Invoke-List {
 switch ($Command.ToLower()) {
   "install" { Install-Plugin }
   "add" {
-    if (-not $Endpoint) { throw "usage: install.ps1 add <endpoint> [providerID]" }
+    if (-not $Endpoint) { throw "usage: install.ps1 add <endpoint> [providerID] [-ApiKey KEY]" }
     Install-Plugin
     Invoke-Add
     Write-Host "restart OpenCode (or wait for the next poll) to pick it up"
   }
   "remove" { Invoke-Remove }
   "list" { Invoke-List }
-  default { throw "usage: install.ps1 [add <endpoint> [providerID] | remove <endpoint> | list | install]" }
+  default { throw "usage: install.ps1 [add <endpoint> [providerID] [-ApiKey KEY] | remove <endpoint> | list | install]" }
 }

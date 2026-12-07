@@ -9,5 +9,10 @@
   {
     "endpoint": "http://other.local:8000/v1",
     "providerID": "vllm"
+  },
+  {
+    "endpoint": "https://gateway.example.org/v1",
+    "providerID": "myspace",
+    "apiKey": "the-token"
   }
 ]
