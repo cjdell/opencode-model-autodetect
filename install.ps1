@@ -23,7 +23,9 @@
 #
 # Respects OPENCODE_CONFIG_DIR (default $HOME\.config\opencode). Set
 # AUTO_CONTEXT_SRC to a local path or URL to install from somewhere other
-# than the main branch. Needs PowerShell 5.1 or newer.
+# than the main branch. Needs PowerShell 5.1 or newer. Including /v1 in the
+# endpoint is optional: the plugin probes /v1/models first and falls back to
+# /models at the root.
 
 param(
   [Parameter(Position = 0)][string]$Command,

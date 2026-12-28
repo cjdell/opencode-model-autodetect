@@ -14,7 +14,7 @@
 #
 # Respects OPENCODE_CONFIG_DIR (default ~/.config/opencode). Set
 # AUTO_CONTEXT_SRC to a local path or URL to install from somewhere other
-# than the main branch.
+# than the main branch. Updating the server list needs bun, node, or deno.
 set -euo pipefail
 
 REPO="cjdell/opencode-model-autodetect"
@@ -24,8 +24,11 @@ PLUGINS_DIR="$CONFIG_DIR/plugins"
 PLUGIN_FILE="$PLUGINS_DIR/auto-context.ts"
 SERVERS_FILE="$PLUGINS_DIR/auto-context.servers.json"
 
-TMPJS="$(mktemp)"
-trap 'rm -f "$TMPJS"' EXIT
+# .cjs lets deno run this CommonJS helper without extra flags; bun and node
+# accept it too. A temp dir keeps the extension portable across macOS and Linux.
+TMPDIR_JS="$(mktemp -d)"
+TMPJS="$TMPDIR_JS/servers.cjs"
+trap 'rm -rf "$TMPDIR_JS"' EXIT
 
 cat >"$TMPJS" <<'JS'
 const fs = require("fs");
@@ -121,7 +124,8 @@ JS
 run_js() {
   if command -v bun >/dev/null 2>&1; then bun "$TMPJS"
   elif command -v node >/dev/null 2>&1; then node "$TMPJS"
-  else echo "need bun or node to update $SERVERS_FILE" >&2; exit 1
+  elif command -v deno >/dev/null 2>&1; then deno run --allow-env --allow-read --allow-write "$TMPJS"
+  else echo "need bun, node, or deno to update $SERVERS_FILE" >&2; exit 1
   fi
 }
 
@@ -152,8 +156,10 @@ case "$MODE" in
       esac
       shift
     done
-    install_plugin
+    # Register before downloading the plugin: a missing JS runtime or bad
+    # servers.json must not leave a plugin installed with no server configured.
     MODE=add ENDPOINT="$ENDPOINT" PROVIDER="$PROVIDER" API_KEY="$API_KEY" SERVERS_FILE="$SERVERS_FILE" run_js
+    install_plugin
     echo "restart OpenCode (or wait for the next poll) to pick it up"
     ;;
   remove)

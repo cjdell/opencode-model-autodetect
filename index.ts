@@ -4,11 +4,17 @@ import { readFileSync } from "node:fs"
 // Auto-detect models and context windows for self-hosted OpenAI-compatible servers.
 //
 // Adds one provider per configured server plus one OpenCode model per entry that
-// server's `/models` endpoint reports, using the server-advertised ID,
-// `meta.n_ctx` as the context limit, and `architecture.{input,output}_modalities`
-// as capabilities. Adding or removing models on a server, or changing n_ctx, is
-// picked up on the next poll with no opencode.json edits — no model or provider
-// entry is needed in the config at all.
+// server's OpenAI-compatible `/models` endpoint reports, using the
+// server-advertised ID, `meta.n_ctx` as the context limit, and
+// `architecture.{input,output}_modalities` as capabilities. Adding or removing
+// models on a server, or changing n_ctx, is picked up on the next poll with no
+// opencode.json edits — no model or provider entry is needed in the config at all.
+//
+// An endpoint may be a bare host or include `/v1`: `/v1/models` is tried first
+// (and its `/v1` base is used for completions), falling back to `${endpoint}/models`
+// for servers that serve OpenAI-compatible models at the root. A 401/403 stops
+// the fallback so a gated API is never silently masked by a public root endpoint.
+// Failed probes emit a single warning per distinct problem, without polling noise.
 //
 // Each server can also maintain one stable alias ID that always points at its
 // currently-loaded model, so sessions and references keep working when the
@@ -38,7 +44,7 @@ import { readFileSync } from "node:fs"
 //      every poll.
 //
 // Per-server fields (all optional unless noted):
-//   endpoint:    server root, including /v1 (required)
+//   endpoint:    server base URL, with or without /v1 (required)
 //   providerID:  catalog provider ID, the model reference prefix (required)
 //   name:        display name, default providerID
 //   stableID:    alias ID kept pointing at the loaded model, default "current";
@@ -67,6 +73,13 @@ type ServerEntry = {
   loaded: boolean
 }
 
+// The base URL that actually served an OpenAI-compatible /models response,
+// paired with its detected inventory. Completions go to that same base.
+type ServerInventory = {
+  baseURL: string
+  entries: ServerEntry[]
+}
+
 type ModelsResponse = {
   data?: Array<{
     id?: string
@@ -75,6 +88,40 @@ type ModelsResponse = {
     status?: { value?: string }
   }>
 }
+
+// Prefer the OpenAI-compatible `/v1` base when registering a bare host, since
+// some servers expose a different, non-OpenAI `/models` at the root. When the
+// config already includes `/v1`, probe it first and fall back to the root.
+const candidateBases = (endpoint: string): string[] => {
+  const base = endpoint.replace(/\/+$/, "")
+  const isV1 = /(?:^|\/)v1$/i.test(base)
+  const root = isV1 ? base.replace(/\/v1$/i, "") : base
+  return isV1 ? [base, root] : [`${base}/v1`, base]
+}
+
+const parseEntries = (body: ModelsResponse): ServerEntry[] =>
+  (body?.data ?? [])
+    .filter((entry) => typeof entry?.id === "string" && entry.id.length > 0)
+    .map((entry) => ({
+      id: entry.id as string,
+      ...(typeof entry.meta?.n_ctx === "number" && entry.meta.n_ctx > 0
+        ? { nCtx: Math.floor(entry.meta.n_ctx) }
+        : {}),
+      ...(Array.isArray(entry.architecture?.input_modalities)
+        ? { input: entry.architecture?.input_modalities }
+        : {}),
+      ...(Array.isArray(entry.architecture?.output_modalities)
+        ? { output: entry.architecture?.output_modalities }
+        : {}),
+      loaded: entry.status?.value === "loaded",
+    }))
+
+const sameEntries = (a: ServerEntry, b: ServerEntry): boolean =>
+  a.id === b.id &&
+  a.nCtx === b.nCtx &&
+  a.loaded === b.loaded &&
+  JSON.stringify(a.input ?? []) === JSON.stringify(b.input ?? []) &&
+  JSON.stringify(a.output ?? []) === JSON.stringify(b.output ?? [])
 
 // `fallbackKey` is the plugin-level default (the `apiKey` option, else
 // $AUTO_CONTEXT_API_KEY); a server's own `apiKey` wins over it, and an
@@ -167,7 +214,16 @@ export default Plugin.define({
 
     // providerID -> detected inventory. Mutated in place; read synchronously
     // by the transforms below.
-    const detected = new Map<string, ServerEntry[]>()
+    const detected = new Map<string, ServerInventory>()
+    // providerID -> last warning issued, so a broken server warns once per
+    // distinct problem rather than on every poll.
+    const lastWarning = new Map<string, string>()
+    const warn = (providerID: string, message?: string) => {
+      if (lastWarning.get(providerID) === message) return
+      if (message === undefined) lastWarning.delete(providerID)
+      else lastWarning.set(providerID, message)
+      if (message) console.warn(`auto-context: ${message}`)
+    }
 
     const toInfo = (server: ServerConfig, id: string, entry: ServerEntry) => {
       const info = Model.Info.default(
@@ -202,48 +258,60 @@ export default Plugin.define({
     const probe = async (): Promise<boolean> => {
       let changed = false
       for (const server of servers) {
-        try {
-          const response = await fetch(`${server.endpoint}/models`, {
-            signal: AbortSignal.timeout(5000),
-            // Absent rather than empty: `Bearer ` with nothing after it is a header a
-            // strict gate may read as a malformed credential rather than as "none
-            // supplied", and an ungated llama.cpp ignores an empty bearer anyway.
-            ...(server.apiKey ? { headers: { Authorization: `Bearer ${server.apiKey}` } } : {}),
-          })
-          if (!response.ok) continue
-          const body = (await response.json()) as ModelsResponse
-          const entries: ServerEntry[] = (body.data ?? [])
-            .filter((entry) => typeof entry?.id === "string" && entry.id.length > 0)
-            .map((entry) => ({
-              id: entry.id as string,
-              ...(typeof entry.meta?.n_ctx === "number" && entry.meta.n_ctx > 0
-                ? { nCtx: Math.floor(entry.meta.n_ctx) }
-                : {}),
-              ...(Array.isArray(entry.architecture?.input_modalities)
-                ? { input: entry.architecture?.input_modalities }
-                : {}),
-              ...(Array.isArray(entry.architecture?.output_modalities)
-                ? { output: entry.architecture?.output_modalities }
-                : {}),
-              loaded: entry.status?.value === "loaded",
-            }))
-          if (entries.length === 0) continue
-          const previous = detected.get(server.providerID)
-          const same =
-            previous !== undefined &&
-            previous.length === entries.length &&
-            previous.every(
-              (old, i) =>
-                old.id === entries[i].id &&
-                old.nCtx === entries[i].nCtx &&
-                old.loaded === entries[i].loaded,
-            )
-          if (!same) {
-            detected.set(server.providerID, entries)
-            changed = true
+        const failures: string[] = []
+        let inventory: ServerInventory | undefined
+        let authFailure = false
+        for (const base of candidateBases(server.endpoint)) {
+          const url = `${base}/models`
+          try {
+            const response = await fetch(url, {
+              signal: AbortSignal.timeout(5000),
+              // Absent rather than empty: `Bearer ` with nothing after it is a header a
+              // strict gate may read as a malformed credential rather than as "none
+              // supplied", and an ungated llama.cpp ignores an empty bearer anyway.
+              ...(server.apiKey ? { headers: { Authorization: `Bearer ${server.apiKey}` } } : {}),
+            })
+            if (!response.ok) {
+              failures.push(`${url} -> ${response.status}`)
+              // A gated API needs its key; do not fall back to a public root
+              // endpoint and silently register a different model catalog.
+              if (response.status === 401 || response.status === 403) {
+                authFailure = true
+                break
+              }
+              continue
+            }
+            const entries = parseEntries((await response.json()) as ModelsResponse)
+            if (entries.length === 0) {
+              failures.push(`${url} -> no models`)
+              continue
+            }
+            inventory = { baseURL: base, entries }
+            break
+          } catch (error) {
+            failures.push(`${url} -> ${error instanceof Error ? error.message : String(error)}`)
           }
-        } catch {
-          // Server unreachable right now; keep the last known inventory and retry next poll.
+        }
+        if (!inventory) {
+          warn(
+            server.providerID,
+            `${server.providerID}: no usable models (${failures.join("; ")})${
+              authFailure ? "; add an apiKey" : "; expecting an OpenAI-compatible /models response"
+            }`,
+          )
+          // Server unreachable or gated right now; keep the last known inventory and retry next poll.
+          continue
+        }
+        warn(server.providerID, undefined)
+        const previous = detected.get(server.providerID)
+        const same =
+          previous !== undefined &&
+          previous.baseURL === inventory.baseURL &&
+          previous.entries.length === inventory.entries.length &&
+          previous.entries.every((old, i) => sameEntries(old, inventory.entries[i]))
+        if (!same) {
+          detected.set(server.providerID, inventory)
+          changed = true
         }
       }
       return changed
@@ -251,17 +319,17 @@ export default Plugin.define({
 
     await ctx.provider.transform((editor) => {
       for (const server of servers) {
-        const entries = detected.get(server.providerID)
-        if (!entries) continue
+        const inventory = detected.get(server.providerID)
+        if (!inventory) continue
         editor.add({
           info: {
             ...Provider.Info.empty(Provider.ID.make(server.providerID)),
             name: server.name,
             activation: "enabled",
             package: "@opencode/ai/providers/openai-compatible",
-            settings: { baseURL: server.endpoint, provider: server.providerID, apiKey: server.apiKey },
+            settings: { baseURL: inventory.baseURL, provider: server.providerID, apiKey: server.apiKey },
           } as any,
-          models: modelsFor(server, entries) as any,
+          models: modelsFor(server, inventory.entries) as any,
         })
       }
     })

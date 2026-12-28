@@ -7,6 +7,9 @@ windows, and modality capabilities from self-hosted OpenAI-compatible servers
 Point it at your server and forget it. No more `opencode.json` model entries
 every time you rotate a quant, resize the context, or hot-swap a model:
 
+- **Bare host or `/v1`** — `/v1/models` is tried first and its `/v1` base is used
+  for completions, with a fallback to `${endpoint}/models` for servers that
+  serve OpenAI-compatible models at the root.
 - **One OpenCode model per `/models` entry**, using the server-advertised ID.
 - **Context limit from `meta.n_ctx`** — resize with `-c` on llama.cpp and it
   shows up in OpenCode on the next poll, no config edits.
@@ -26,10 +29,12 @@ every time you rotate a quant, resize the context, or hot-swap a model:
 
 - OpenCode >= 2.3 (tested against 2.3.2; the plugin uses the `@opencode/plugin`
   provider/model transform API).
-- A server exposing the OpenAI-compatible `GET /v1/models`. The `n_ctx`,
-  `architecture` and `status` fields are llama.cpp extensions; without them the
-  plugin still registers the models, just with catalog default limits and no
-  loaded-model alias tracking.
+- A server exposing the OpenAI-compatible `GET /v1/models` (or `GET /models` on
+  the root). The `n_ctx`, `architecture` and `status` fields are llama.cpp
+  extensions; without them the plugin still registers the models, just with
+  catalog default limits and no loaded-model alias tracking.
+- `install.sh` needs `bun`, `node`, or `deno` to write the server list;
+  `install.ps1` needs only PowerShell.
 
 ## Install
 
@@ -90,7 +95,9 @@ poll without restarting OpenCode.
 
 Restart OpenCode; the server's models show up in the picker. The provider ID
 is derived from the hostname (`http://llama.int.example.org:8080/v1` →
-`llama`); pass a second argument to override it.
+`llama`); pass a second argument to override it. Including `/v1` is optional —
+a bare host like `https://llm.ai.chrisdell.info` resolves to its
+`/v1/models` catalog automatically.
 
 ### Manual install
 
@@ -153,7 +160,7 @@ Per-server fields (all optional unless noted):
 
 | Field        | Meaning                                                                                                       | Default            |
 | ------------ | ------------------------------------------------------------------------------------------------------------- | ------------------ |
-| `endpoint`   | **Required.** Server root, including `/v1`.                                                                     | —                  |
+| `endpoint`   | **Required.** Server base URL; `/v1` is optional and auto-detected.                                             | —                  |
 | `providerID` | **Required.** Catalog provider ID — the prefix in model references (`llama/qwen3-32b`).                        | —                  |
 | `name`       | Display name in pickers.                                                                                        | `providerID`       |
 | `stableID`   | Alias ID kept pointing at the server's currently-loaded model; `""` disables the alias.                        | `"current"`        |
@@ -161,8 +168,8 @@ Per-server fields (all optional unless noted):
 | `apiKey`     | Bearer token sent as `Authorization: Bearer …` on the probe and handed to the provider for completions.         | the `apiKey` option |
 
 Top-level options: `apiKey` — the default token for every server that names
-none (minimum 5, default 60); `pollSeconds` — the re-probe interval for every
-server. `AUTO_CONTEXT_API_KEY` is the environment form of the same default, and
+none; `pollSeconds` — the re-probe interval for every server (minimum 5, default
+60). `AUTO_CONTEXT_API_KEY` is the environment form of the same default, and
 `--api-key` / `-ApiKey` is the installer's form of the per-server one.
 
 A server that names no key sends **no** `Authorization` header at all — not an
@@ -170,28 +177,34 @@ empty `Bearer `. `install.sh` writes the file holding a token `chmod 600`.
 
 ## How it works
 
-- Polls `${endpoint}/models` per server. Each entry becomes an OpenCode model
-  under a synthetic openai-compatible provider with `baseURL` set.
+- Probes `${endpoint}/v1/models` first (or `${endpoint}/models` if the config
+  already ends in `/v1`), falling back to the other base if it returns no usable
+  models. A 401/403 stops the fallback, so a gated API is never masked by a
+  public root endpoint. Each entry becomes an OpenCode model under a synthetic
+  openai-compatible provider whose `baseURL` is the base that answered.
 - `meta.n_ctx` becomes the model's context limit. The output limit is clamped
   to a quarter of the detected context (minimum 1024) so a small self-hosted
   window still leaves room for the prompt.
 - Entries with `status.value === "loaded"` are the "loaded" model; the
   server's `stableID` alias is registered to point at it and sends requests as
   its ID. This keeps references like `llama/current` stable across llama.cpp
-  alias changes (`--model` swaps, `-a` renames).
+  alias changes (`--model` swaps, `-a` renames). Set `stableID` to an actual
+  model ID (e.g. `"r9700-current"`) to make that model the catalog default.
 - The transforms only rebuild the registry when something actually changed, so
-  an idle server costs one HTTP GET per poll.
+  an idle server costs one HTTP GET per poll. Failed probes log one warning per
+  distinct problem rather than repeating on every poll.
 
 ## Troubleshooting
 
-- **No models appear**: the endpoint must answer `GET ${endpoint}/models` with
-  `{"data": [...]}`; check with `curl`. Unreachable servers are silently
-  retried each poll — start llama.cpp first, models arrive on their own.
+- **No models appear**: the endpoint must answer `GET .../models` with
+  `{"data": [...]}`; check with `curl https://your-host/v1/models`. If your
+  server exposes a non-OpenAI `/models` at the root, register the `/v1` base
+  explicitly. Unreachable servers are retried each poll — start llama.cpp
+  first, models arrive on their own.
 - **A 401 is not an unreachable server**: a gated endpoint answers and refuses
   at the same time, so add the token (`--api-key`, `apiKey`, or
-  `AUTO_CONTEXT_API_KEY`) and the models arrive on the next poll. Without a
-  key the plugin shows nothing rather than an error, because it cannot tell a
-  gated server from a down one.
+  `AUTO_CONTEXT_API_KEY`) and the models arrive on the next poll. The plugin
+  warns once with the failing URL and status so a missing key is visible.
 - **`@opencode/plugin` not found**: the import is provided by the OpenCode
   plugin runtime (>= 2.3). If you typecheck this file standalone, add
   `@opencode/plugin` as a devDependency.
