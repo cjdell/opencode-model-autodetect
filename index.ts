@@ -86,6 +86,12 @@ type ModelsResponse = {
     meta?: { n_ctx?: number }
     architecture?: { input_modalities?: string[]; output_modalities?: string[] }
     status?: { value?: string }
+    // Some gateways report these at the top level instead of the llama.cpp
+    // `meta`/`architecture`/`status` shape above.
+    context_window?: number | null
+    input?: string[]
+    output?: string[]
+    state?: string
   }>
 }
 
@@ -102,19 +108,18 @@ const candidateBases = (endpoint: string): string[] => {
 const parseEntries = (body: ModelsResponse): ServerEntry[] =>
   (body?.data ?? [])
     .filter((entry) => typeof entry?.id === "string" && entry.id.length > 0)
-    .map((entry) => ({
-      id: entry.id as string,
-      ...(typeof entry.meta?.n_ctx === "number" && entry.meta.n_ctx > 0
-        ? { nCtx: Math.floor(entry.meta.n_ctx) }
-        : {}),
-      ...(Array.isArray(entry.architecture?.input_modalities)
-        ? { input: entry.architecture?.input_modalities }
-        : {}),
-      ...(Array.isArray(entry.architecture?.output_modalities)
-        ? { output: entry.architecture?.output_modalities }
-        : {}),
-      loaded: entry.status?.value === "loaded",
-    }))
+    .map((entry) => {
+      const nCtx = entry.meta?.n_ctx ?? entry.context_window ?? undefined
+      const input = entry.architecture?.input_modalities ?? entry.input
+      const output = entry.architecture?.output_modalities ?? entry.output
+      return {
+        id: entry.id as string,
+        ...(typeof nCtx === "number" && nCtx > 0 ? { nCtx: Math.floor(nCtx) } : {}),
+        ...(Array.isArray(input) && input.length > 0 ? { input } : {}),
+        ...(Array.isArray(output) && output.length > 0 ? { output } : {}),
+        loaded: entry.status?.value === "loaded" || entry.state === "loaded",
+      }
+    })
 
 const sameEntries = (a: ServerEntry, b: ServerEntry): boolean =>
   a.id === b.id &&

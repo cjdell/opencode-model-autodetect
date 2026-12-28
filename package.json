@@ -1,6 +1,6 @@
 {
   "name": "opencode-model-autodetect",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "OpenCode plugin that auto-detects models and context windows from self-hosted OpenAI-compatible servers (llama.cpp and friends)",
   "type": "module",
   "license": "MIT",

@@ -31,8 +31,10 @@ every time you rotate a quant, resize the context, or hot-swap a model:
   provider/model transform API).
 - A server exposing the OpenAI-compatible `GET /v1/models` (or `GET /models` on
   the root). The `n_ctx`, `architecture` and `status` fields are llama.cpp
-  extensions; without them the plugin still registers the models, just with
-  catalog default limits and no loaded-model alias tracking.
+  extensions; gateways that instead report `context_window`, `input`, `output`
+  and `state` at the top level are read too. Without any of them the plugin
+  still registers the models, just with catalog default limits and no
+  loaded-model alias tracking.
 - `install.sh` needs `bun`, `node`, or `deno` to write the server list;
   `install.ps1` needs only PowerShell.
 
@@ -182,12 +184,13 @@ empty `Bearer `. `install.sh` writes the file holding a token `chmod 600`.
   models. A 401/403 stops the fallback, so a gated API is never masked by a
   public root endpoint. Each entry becomes an OpenCode model under a synthetic
   openai-compatible provider whose `baseURL` is the base that answered.
-- `meta.n_ctx` becomes the model's context limit. The output limit is clamped
-  to a quarter of the detected context (minimum 1024) so a small self-hosted
-  window still leaves room for the prompt.
-- Entries with `status.value === "loaded"` are the "loaded" model; the
-  server's `stableID` alias is registered to point at it and sends requests as
-  its ID. This keeps references like `llama/current` stable across llama.cpp
+- `meta.n_ctx` becomes the model's context limit (falling back to a top-level
+  `context_window` for gateways that report it there). The output limit is
+  clamped to a quarter of the detected context (minimum 1024) so a small
+  self-hosted window still leaves room for the prompt.
+- Entries with `status.value === "loaded"` (or a top-level `state === "loaded"`)
+  are the "loaded" model; the server's `stableID` alias is registered to point
+  at it and sends requests as its ID. This keeps references like `llama/current` stable across llama.cpp
   alias changes (`--model` swaps, `-a` renames). Set `stableID` to an actual
   model ID (e.g. `"r9700-current"`) to make that model the catalog default.
 - The transforms only rebuild the registry when something actually changed, so
